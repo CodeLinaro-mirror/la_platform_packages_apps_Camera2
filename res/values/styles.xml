@@ -219,6 +219,7 @@
     <style name="start_up_dialog_content">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">match_parent</item>
+        <item name="android:fitsSystemWindows">true</item>
     </style>
     <style name="fullscreen_dialog_title">
         <item name="android:textSize">24sp</item>
