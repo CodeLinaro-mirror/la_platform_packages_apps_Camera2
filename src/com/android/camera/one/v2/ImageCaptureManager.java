@@ -751,7 +751,7 @@ public class ImageCaptureManager extends CameraCaptureSession.CaptureCallback im
         try {
             mCapturedImageBuffer.reopenBuffer(unpinnedReservedSlots);
         } catch (InterruptedException e) {
-            e.printStackTrace();
+            Log.w(TAG, "Interrupted while reopening buffer", e);
         }
     }
 
@@ -767,7 +767,7 @@ public class ImageCaptureManager extends CameraCaptureSession.CaptureCallback im
                 }
             });
         } catch (InterruptedException e) {
-            e.printStackTrace();
+            Log.w(TAG, "Interrupted while closing buffer", e);
         }
     }
 }
