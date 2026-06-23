@@ -63,9 +63,9 @@ final class FastCameraReset implements FailureHandler {
             mLog.w("abortCaptures()");
             mCaptureSession.abortCaptures();
         } catch (CameraAccessException e) {
-            e.printStackTrace();
+            mLog.e("Could not abort captures", e);
         } catch (CameraCaptureSessionClosedException e) {
-            e.printStackTrace();
+            mLog.w("Could not abort captures, session closed", e);
         }
         mLog.w("flushing existing camera commands");
         mCommandExecutor.flush();

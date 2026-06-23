@@ -56,7 +56,7 @@ public class CameraCommandExecutor implements SafeCloseable {
                 // deadlocked waiting for resources which can never be acquired,
                 // or the command was aborted because the necessary resources
                 // will never be available because the system is shutting down.
-                e.printStackTrace();
+                mLog.w("Resource acquisition failed during execution of " + mCommand, e);
             } catch (InterruptedException e) {
                 // If interrupted, just return because the system is shutting
                 // down.

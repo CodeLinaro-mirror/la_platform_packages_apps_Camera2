@@ -71,7 +71,7 @@ public class XmpUtil {
       XMPMetaFactory.getSchemaRegistry().registerNamespace(
           GOOGLE_PANO_NAMESPACE, PANO_PREFIX);
     } catch (XMPException e) {
-      e.printStackTrace();
+      Log.e(TAG, "Failed to register namespace", e);
     }
   }
 
