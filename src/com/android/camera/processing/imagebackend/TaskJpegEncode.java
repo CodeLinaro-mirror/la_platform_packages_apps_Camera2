@@ -170,7 +170,7 @@ public abstract class TaskJpegEncode extends TaskImageContainer {
         try {
             postViewBytes.flush();
         } catch (IOException e) {
-            e.printStackTrace();
+            Log.e(TAG, "Failed to flush postViewBytes", e);
         }
 
         Log.e(TAG, "TIMER_END NV21 to Jpeg Conversion.");
