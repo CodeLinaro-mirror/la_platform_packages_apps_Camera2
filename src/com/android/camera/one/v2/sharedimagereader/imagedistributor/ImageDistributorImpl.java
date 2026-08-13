@@ -18,12 +18,14 @@ package com.android.camera.one.v2.sharedimagereader.imagedistributor;
 
 import com.android.camera.async.BufferQueue;
 import com.android.camera.async.BufferQueueController;
+import com.android.camera.async.SafeCloseable;
 import com.android.camera.debug.Log;
 import com.android.camera.debug.Logger;
 import com.android.camera.one.v2.camera2proxy.ImageProxy;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -35,7 +37,19 @@ import javax.annotation.concurrent.GuardedBy;
  * according to their timestamp.
  */
 @ParametersAreNonnullByDefault
-class ImageDistributorImpl implements ImageDistributor {
+class ImageDistributorImpl implements ImageDistributor, SafeCloseable {
+    /**
+     * Maximum number of unmatched images to hold in the pending queue before
+     * forcing eviction.
+     * <p>
+     * Must be strictly less than the total TicketPool capacity (e.g. 13) to ensure
+     * that Gralloc buffer pool is never completely exhausted. Keeping free buffers
+     * allows the Camera HAL to continue streaming new frames, which is required
+     * to trigger the eviction condition and prevent live preview freezing.
+     * </p>
+     */
+    private static final int MAX_PENDING_IMAGES = 8;
+
     /**
      * An input timestamp stream and an output image stream to receive images
      * with timestamps which match those found in the input stream.
@@ -61,31 +75,33 @@ class ImageDistributorImpl implements ImageDistributor {
     @GuardedBy("mDispatchTable")
     private final Set<DispatchRecord> mDispatchTable;
 
-    /**
-     * A stream to consume timestamps for all images captured by the underlying
-     * device. This is used as a kind of clock-signal to indicate when timestamp
-     * streams for entries in the {@link #mDispatchTable} are up-to-date.
-     */
-    private final BufferQueue<Long> mGlobalTimestampBufferQueue;
+    private final Object mLock = new Object();
+    @GuardedBy("mLock")
+    private final List<ImageProxy> mPendingImages = new ArrayList<>();
+    @GuardedBy("mLock")
+    private long mLatestGlobalTimestamp = -1;
+    @GuardedBy("mLock")
+    private boolean mClosed = false;
 
-    /*
-     * @param globalTimestampStream A stream of timestamps for every capture
-     * processed by the underlying {@link CaptureSession}. This is used to
-     * synchronize all of the timestamp streams associated with each added
-     * output stream.
-     */
-    public ImageDistributorImpl(Logger.Factory logFactory,
-            BufferQueue<Long> globalTimestampBufferQueue) {
+    public ImageDistributorImpl(Logger.Factory logFactory) {
         mLogger = logFactory.create(new Log.Tag("ImgDistributorImpl"));
-        mGlobalTimestampBufferQueue = globalTimestampBufferQueue;
         mDispatchTable = new HashSet<>();
     }
 
     /**
-     * Distributes the image to all added routes according to timestamp. Note
-     * that this waits until the global timestamp stream indicates that the next
-     * image has been captured to ensure that the timestamp streams for all
-     * routes are up-to-date.
+     * Non-blocking callback invoked on Binder thread when timestamp metadata completes.
+     *
+     * @param timestamp The timestamp of the metadata update.
+     */
+    public void onTimestampAvailable(long timestamp) {
+        synchronized (mLock) {
+            mLatestGlobalTimestamp = Math.max(mLatestGlobalTimestamp, timestamp);
+        }
+        processPendingImages();
+    }
+
+    /**
+     * Distributes the image to all added routes according to timestamp.
      * <p>
      * If interrupted, this will close the image and return.
      * </p>
@@ -95,100 +111,130 @@ class ImageDistributorImpl implements ImageDistributor {
      * @param image The image to distribute.
      */
     public void distributeImage(ImageProxy image) {
-        final long timestamp = image.getTimestamp();
-
-        // Wait until the global timestamp stream indicates that either the
-        // *next* image has been captured, or the stream has been closed. Both
-        // of these conditions are sufficient to guarantee that all other
-        // timestamp streams should have an entry for the *current* image's
-        // timestamp (if the associated image stream needs the image). Note that
-        // this assumes that {@link #mGlobalImageTimestamp} and each timestamp
-        // stream associated with a {@link DispatchRecord} are updated on the
-        // same thread in order.
-        try {
-            while (true) {
-                if (mGlobalTimestampBufferQueue.getNext() > timestamp) {
-                    break;
-                }
+        synchronized (mLock) {
+            if (mClosed) {
+                image.close();
+                return;
             }
-        } catch (InterruptedException e) {
-            image.close();
-            return;
-        } catch (BufferQueue.BufferQueueClosedException e) {
-            // If the stream is closed, then all other timestamp streams must be
-            // up-to-date.
+            mPendingImages.add(image);
         }
+        processPendingImages();
+    }
 
-        List<BufferQueueController<ImageProxy>> streamsToReceiveImage = new ArrayList<>();
-        Set<DispatchRecord> deadRecords = new HashSet<>();
+    private void processPendingImages() {
+        synchronized (mLock) {
+            processPendingImagesLocked();
+        }
+    }
 
+    @GuardedBy("mLock")
+    private void processPendingImagesLocked() {
         // mDispatchTable may be modified in {@link #addRoute} while iterating,
         // so to avoid unnecessary locking, make a copy to iterate over.
         Set<DispatchRecord> recordsToProcess;
         synchronized (mDispatchTable) {
             recordsToProcess = new HashSet<>(mDispatchTable);
         }
-        for (DispatchRecord dispatchRecord : recordsToProcess) {
+
+        Set<DispatchRecord> deadRecords = new HashSet<>();
+        for (DispatchRecord record : recordsToProcess) {
             // If either the input timestampBufferQueue or the output
             // imageStream is closed, then the route can be removed.
-            if (dispatchRecord.timestampBufferQueue.isClosed() ||
-                    dispatchRecord.imageStream.isClosed()) {
-                deadRecords.add(dispatchRecord);
+            if (record.timestampBufferQueue.isClosed() || record.imageStream.isClosed()) {
+                deadRecords.add(record);
             }
-            Long requestedImageTimestamp = dispatchRecord.timestampBufferQueue.peekNext();
-            while (requestedImageTimestamp != null && requestedImageTimestamp < timestamp) {
-                // This branch should only run if there is an error in the
-                // camera framework/driver. (Technically, we could get here if
-                // an ImageStream was not registered with the ImageDistributor
-                // before the image arrived, or if the timestamp stream was not
-                // updated appropriately. Both of these conditions would be
-                // serious app-level bugs, however, and are less likely
-                // than a framework/driver error.)
-                // If the current image is newer than the image requested by a
-                // stream in the dispatch table, then the driver must have
-                // skipped the requested image.
-
-                mLogger.e(String.format("Image (%d) expected, but never received!  Instead, " +
-                        "received (%d)!  This is likely a camera driver error.",
-                        requestedImageTimestamp, timestamp), new RuntimeException());
-
-                // TODO There may be threads blocked, waiting to receive the
-                // requested image.
-                // This should propagate the absent-image through
-                // dispatchRecord.imageStream to avoid starvation.
-
-                dispatchRecord.timestampBufferQueue.discardNext();
-                requestedImageTimestamp = dispatchRecord.timestampBufferQueue.peekNext();
-            }
-            if (requestedImageTimestamp == null) {
-                continue;
-            }
-            if (requestedImageTimestamp == timestamp) {
-                // Discard the value we just looked at.
-                dispatchRecord.timestampBufferQueue.discardNext();
-                streamsToReceiveImage.add(dispatchRecord.imageStream);
+        }
+        if (!deadRecords.isEmpty()) {
+            synchronized (mDispatchTable) {
+                mDispatchTable.removeAll(deadRecords);
+                recordsToProcess.removeAll(deadRecords);
             }
         }
 
-        synchronized (mDispatchTable) {
-            mDispatchTable.removeAll(deadRecords);
-        }
+        Iterator<ImageProxy> iterator = mPendingImages.iterator();
+        while (iterator.hasNext()) {
+            ImageProxy image = iterator.next();
+            long timestamp = image.getTimestamp();
 
-        int streamsToReceiveImageSize = streamsToReceiveImage.size();
-        // If nobody needs the image, just close the image.
-        if (streamsToReceiveImageSize == 0) {
-            image.close();
-            return;
-        }
+            // Wait to process image until global metadata has caught up to this image's timestamp,
+            // unless pending images buffer exceeds fallback limit MAX_PENDING_IMAGES.
+            if (timestamp > mLatestGlobalTimestamp
+                    && mPendingImages.size() <= MAX_PENDING_IMAGES) {
+                break;
+            }
 
-        RefCountedImageProxy sharedImage = new RefCountedImageProxy(image,
-                streamsToReceiveImageSize);
-        for (BufferQueueController<ImageProxy> outputStream : streamsToReceiveImage) {
-            // Wrap shared image to ensure that *each* stream must close the
-            // image before the underlying reference count is decremented,
-            // regardless of how many times it is closed from each stream.
-            ImageProxy singleCloseImage = new SingleCloseImageProxy(sharedImage);
-            outputStream.update(singleCloseImage);
+            List<DispatchRecord> matchedRecords = new ArrayList<>();
+            List<BufferQueueController<ImageProxy>> streamsToReceiveImage = new ArrayList<>();
+            boolean waitingForTimestamp = false;
+
+            for (DispatchRecord dispatchRecord : recordsToProcess) {
+                Long requestedImageTimestamp = dispatchRecord.timestampBufferQueue.peekNext();
+                while (requestedImageTimestamp != null && requestedImageTimestamp < timestamp) {
+                    // This branch should only run if there is an error in the
+                    // camera framework/driver. (Technically, we could get here if
+                    // an ImageStream was not registered with the ImageDistributor
+                    // before the image arrived, or if the timestamp stream was not
+                    // updated appropriately. Both of these conditions would be
+                    // serious app-level bugs, however, and are less likely
+                    // than a framework/driver error.)
+                    // If the current image is newer than the image requested by a
+                    // stream in the dispatch table, then the driver must have
+                    // skipped the requested image.
+
+                    mLogger.e(String.format("Image (%d) expected, but never received!  Instead, " +
+                            "received (%d)!  This is likely a camera driver error.",
+                            requestedImageTimestamp, timestamp), new RuntimeException());
+
+                    // TODO There may be threads blocked, waiting to receive the
+                    // requested image.
+                    // This should propagate the absent-image through
+                    // dispatchRecord.imageStream to avoid starvation.
+
+                    dispatchRecord.timestampBufferQueue.discardNext();
+                    requestedImageTimestamp = dispatchRecord.timestampBufferQueue.peekNext();
+                }
+
+                if (requestedImageTimestamp == null) {
+                    if (!dispatchRecord.timestampBufferQueue.isClosed()) {
+                        waitingForTimestamp = true;
+                    }
+                } else if (requestedImageTimestamp == timestamp) {
+                    matchedRecords.add(dispatchRecord);
+                    streamsToReceiveImage.add(dispatchRecord.imageStream);
+                }
+            }
+
+            if (waitingForTimestamp && mPendingImages.size() <= MAX_PENDING_IMAGES) {
+                // Wait to process this image until all timestamps are available
+                // or the fallback limit is reached.
+                break;
+            }
+
+            int count = streamsToReceiveImage.size();
+            if (count > 0) {
+                for (DispatchRecord matchedRecord : matchedRecords) {
+                    matchedRecord.timestampBufferQueue.discardNext();
+                }
+                RefCountedImageProxy sharedImage = new RefCountedImageProxy(image, count);
+                for (BufferQueueController<ImageProxy> outputStream : streamsToReceiveImage) {
+                    ImageProxy singleCloseImage = new SingleCloseImageProxy(sharedImage);
+                    try {
+                        outputStream.update(singleCloseImage);
+                    } catch (Exception e) {
+                        mLogger.e("Failed to dispatch image to stream, closing single instance to "
+                                + "balance refcount", e);
+                        singleCloseImage.close();
+                    }
+                }
+            } else {
+                if (mPendingImages.size() > MAX_PENDING_IMAGES) {
+                    mLogger.w(String.format("mPendingImages size (%d) exceeded MAX_PENDING_IMAGES "
+                            + "(%d)! Forcibly discarding image (%d).",
+                            mPendingImages.size(), MAX_PENDING_IMAGES, timestamp));
+                }
+                image.close();
+            }
+            iterator.remove();
         }
     }
 
@@ -210,6 +256,23 @@ class ImageDistributorImpl implements ImageDistributor {
             BufferQueueController<ImageProxy> outputStream) {
         synchronized (mDispatchTable) {
             mDispatchTable.add(new DispatchRecord(inputTimestampBufferQueue, outputStream));
+        }
+        processPendingImages();
+    }
+
+    @Override
+    public void close() {
+        List<ImageProxy> imagesToClose;
+        synchronized (mLock) {
+            if (mClosed) {
+                return;
+            }
+            mClosed = true;
+            imagesToClose = new ArrayList<>(mPendingImages);
+            mPendingImages.clear();
+        }
+        for (ImageProxy image : imagesToClose) {
+            image.close();
         }
     }
 }

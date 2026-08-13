@@ -18,7 +18,6 @@ package com.android.camera.one.v2.sharedimagereader.imagedistributor;
 
 import android.os.Handler;
 
-import com.android.camera.async.ConcurrentBufferQueue;
 import com.android.camera.async.HandlerFactory;
 import com.android.camera.async.Lifetime;
 import com.android.camera.async.Updatable;
@@ -40,10 +39,16 @@ public class ImageDistributorFactory {
      */
     public ImageDistributorFactory(Lifetime lifetime, ImageReaderProxy imageReader,
             HandlerFactory handlerFactory) {
-        ConcurrentBufferQueue<Long> globalTimestampStream = new ConcurrentBufferQueue<>();
-        mTimestampStream = globalTimestampStream;
-        lifetime.add(globalTimestampStream);
-        mImageDistributor = new ImageDistributorImpl(Loggers.tagFactory(), globalTimestampStream);
+        mImageDistributor = new ImageDistributorImpl(Loggers.tagFactory());
+        lifetime.add(mImageDistributor);
+        mTimestampStream = new Updatable<Long>() {
+            @Override
+            public void update(Long timestamp) {
+                if (timestamp != null) {
+                    mImageDistributor.onTimestampAvailable(timestamp);
+                }
+            }
+        };
 
         // This imageReaderHandler will be created with a very very high thread
         // priority because missing any input event potentially stalls the
